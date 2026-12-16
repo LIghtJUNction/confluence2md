@@ -584,11 +584,11 @@ static TABLE_BLOCK_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?is)<table\b([^>]*)>(.*?)</table>").unwrap());
 static TABLE_TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)</?table\b[^>]*>").unwrap());
 
-/// Detect whether a table HTML fragment contains `colspan` or `rowspan` attrs.
+/// A span of one does not merge cells, matching `node_has_merged_cells`.
 fn html_has_merged_cells(table_html: &str) -> bool {
     static MERGE_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"(?i)(colspan|rowspan)\s*=\s*["']?\d"#).unwrap());
-    MERGE_RE.is_match(table_html)
+        Lazy::new(|| Regex::new(r#"(?i)(?:colspan|rowspan)\s*=\s*["']?(\d+)"#).unwrap());
+    MERGE_RE.captures_iter(table_html).any(|c| &c[1] != "1")
 }
 
 fn is_close_table_tag(tag: &str) -> bool {
@@ -800,9 +800,9 @@ fn expand_single_table(table_html: &str) -> String {
     static SPAN_ATTR_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r#"(?i)\s*(colspan|rowspan)\s*=\s*["']?\d+["']?"#).unwrap());
 
-    let rows: Vec<&str> = TR_RE
+    let rows: Vec<_> = TR_RE
         .captures_iter(table_html)
-        .map(|c| c.get(1).unwrap().as_str())
+        .map(|c| c.get(1).unwrap())
         .collect();
     if rows.is_empty() {
         return table_html.to_string();
@@ -820,7 +820,7 @@ fn expand_single_table(table_html: &str) -> String {
     let mut max_cols: usize = 0;
 
     for (row_idx, row_content) in rows.iter().enumerate() {
-        let cells: Vec<_> = CELL_RE.captures_iter(row_content).collect();
+        let cells: Vec<_> = CELL_RE.captures_iter(row_content.as_str()).collect();
         let mut col_idx = 0;
 
         if occupied[row_idx].len() < max_cols {
@@ -895,24 +895,19 @@ fn expand_single_table(table_html: &str) -> String {
         }
     }
 
-    // Reconstruct the table
-    static TR_OPEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<tr\b[^>]*>").unwrap());
-    let tr_opens: Vec<&str> = TR_OPEN_RE
-        .find_iter(table_html)
-        .map(|m| m.as_str())
-        .collect();
-
     fn default_tag_for_row(row: &[Option<CellInfo>]) -> &str {
         row.iter()
             .find_map(|cell| cell.as_ref().map(|c| c.tag.as_str()))
             .unwrap_or("td")
     }
 
-    let mut new_rows = String::new();
-    for (row_idx, row) in grid.iter().enumerate() {
-        let tr_open = tr_opens.get(row_idx).copied().unwrap_or("<tr>");
+    // Replace only row contents so section boundaries such as </thead><tbody> survive.
+    let mut new_rows = String::with_capacity(table_html.len());
+    let mut cursor = 0;
+    for (original, row) in rows.iter().zip(&grid) {
+        new_rows.push_str(&table_html[cursor..original.start()]);
+        cursor = original.end();
         let def_tag = default_tag_for_row(row);
-        new_rows.push_str(tr_open);
         for cell in row.iter() {
             match cell {
                 Some(info) => {
@@ -936,25 +931,9 @@ fn expand_single_table(table_html: &str) -> String {
                 }
             }
         }
-        new_rows.push_str("</tr>");
     }
-
-    // Find content before the first <tr> (table open tag, colgroup, tbody open, etc.)
-    static BEFORE_FIRST_TR: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)^(<table\b[^>]*>)(.*?)(<tr\b)").unwrap());
-
-    if let Some(cap) = BEFORE_FIRST_TR.captures(table_html) {
-        let prefix = format!("{}{}", &cap[1], &cap[2]);
-        let has_tbody = table_html.contains("</tbody>");
-        let suffix = if has_tbody {
-            "</tbody></table>"
-        } else {
-            "</table>"
-        };
-        format!("{prefix}{new_rows}{suffix}")
-    } else {
-        table_html.to_string()
-    }
+    new_rows.push_str(&table_html[cursor..]);
+    new_rows
 }
 
 /// For `TableConversion::Always`: ensure every `<table>` has a `<thead>` by
@@ -1181,6 +1160,21 @@ A -> B
         assert!(table_lines[2].contains("sample-tool"), "{md}");
         assert!(table_lines[3].contains("サンプル管理機能"), "{md}");
         assert!(!md.contains("<table"), "{md}");
+    }
+
+    #[test]
+    fn default_mode_promotes_table_with_unit_spans() {
+        let html = r#"<table><tbody><tr><td colspan="1">A</td><td>B</td></tr><tr><td rowspan="1">x</td><td>y</td></tr></tbody></table>"#;
+        assert_eq!(td(html), "| A | B |\n| - | - |\n| x | y |\n");
+    }
+
+    #[test]
+    fn always_mode_keeps_body_rows_after_explicit_thead() {
+        let html = r#"<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td colspan="2">merged</td></tr><tr><td>x</td><td>y</td></tr></tbody></table>"#;
+        assert_eq!(
+            td_always(html),
+            "| A      | B |\n| ------ | - |\n| merged |   |\n| x      | y |\n"
+        );
     }
 
     #[test]
